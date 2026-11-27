@@ -18,8 +18,7 @@ tar_option_set(
     "tidygeocoder",
     "tidyr",
     "stringr",
-    "sf",
-    "sfarrow"
+    "sf"
   )
 )
 
@@ -84,12 +83,21 @@ list(
 
   tar_target(rin_service_areas_geojson_file, command = rin_service_areas_geojson, format = "file"),
 
-  # Write rin_service_areas_sf out to .parquet file using arrow::write_parquet
+  # Write rin_service_areas_sf out as GeoParquet 1.x with GDAL's Parquet driver.
+  # sfarrow::st_write_parquet wrote a pre-1.0 draft of the "geo" metadata
+  # ("schema_version": "0.1.0", no "version", CRS as WKT), which DuckDB rejects
+  # ("Geoparquet metadata does not have a version"). The Parquet driver needs an
+  # sf built against a GDAL that has it (e.g. Homebrew's gdal; the CRAN macOS
+  # binary's bundled GDAL does not). WRITE_COVERING_BBOX=NO keeps the column set
+  # unchanged (no extra bbox struct column for readers such as hyparquet).
   tar_target(
     rin_service_areas_parquet,
     {
+      stopifnot("sf's GDAL has no Parquet driver" = "Parquet" %in% sf::st_drivers()$name)
       file_path <- here::here("data/rin_service_areas.parquet")
-      st_write_parquet(obj = rin_service_areas_sf, dsn = file_path)
+      sf::st_write(rin_service_areas_sf, file_path, driver = "Parquet",
+                   layer_options = "WRITE_COVERING_BBOX=NO",
+                   delete_dsn = TRUE, quiet = TRUE)
       file_path
     },
     format = "file"
