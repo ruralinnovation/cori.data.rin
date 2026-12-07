@@ -44,7 +44,11 @@ a subset of a vintage.
 The caller owns the connection. A lazy table stops working once its
 connection is closed, so this cannot clean up after itself: either pass an
 open \code{con} and close it yourself, or close the one this opens, which is
-reachable with \code{dbplyr::remote_con()}.
+reachable with \code{dbplyr::remote_con()}. The connection is set to read
+parquet without GeoParquet conversion
+(\verb{SET enable_geoparquet_conversion = false}), including one you pass in.
+For geometry, use \code{get_rin_service_areas(geom = TRUE)}; for an open-ended
+query with DuckDB's default settings, use \code{\link[=read_rin_from_s3]{read_rin_from_s3()}}.
 
 Requires valid IAM credentials configured locally -- see
 \code{\link[=get_rin_service_areas]{get_rin_service_areas()}}.

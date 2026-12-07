@@ -9,8 +9,12 @@ Framework for defining and capturing metrics to monitor and report out on RIN pr
 ```r
 get_rin_service_areas()                    # full version history
 get_rin_service_areas(latest_only = TRUE)  # current records only
+get_rin_service_areas(latest_only = TRUE, geom = TRUE)  # sf, with county polygons
 rin_service_areas_tbl()                    # lazy dbplyr table; filters push down into the S3 read
+read_rin_from_s3(select = "* EXCLUDE (geometry)", filters = "latest_version")  # open-ended SQL
 ```
+
+`get_rin_service_areas()` and `rin_service_areas_tbl()` read the parquet with `SET enable_geoparquet_conversion = false`, so `geometry` arrives as WKB bytes: DuckDB refuses the GeoParquet metadata of vintages through 20261030, and from 20261127 converts `geometry` to a GEOMETRY type the R duckdb client (1.5) cannot return. `geom = FALSE` (the default) drops `geometry` and returns a plain data.frame; `geom = TRUE` returns `sf`. `read_rin_from_s3()` runs `SELECT <select> FROM read_parquet(<vintage>) WHERE <filters>` with DuckDB's default settings, conversion on, so leave `geometry` out of `select` unless your duckdb can return it.
 
 Prefer `rin_service_areas_tbl()` for anything but a whole-table read — `dplyr` verbs piped onto it translate to SQL, so predicates and column selection are pushed into the parquet scan and only the bytes you need come over the wire. The caller owns its connection; close it with `DBI::dbDisconnect(dbplyr::remote_con(x), shutdown = TRUE)`.
 

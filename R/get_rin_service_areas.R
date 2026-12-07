@@ -53,37 +53,63 @@ NULL
 }
 
 
-# Internal: make `con` able to read `uri`, falling back to a non-geospatial
-# read only when DuckDB rejects the file's GeoParquet metadata.
+# Internal: read the parquet as plain parquet, `geometry` as WKB bytes.
 #
-# The file is currently written by sfarrow, whose GeoParquet metadata carries
-# no `version` key, and DuckDB's GeoParquet reader rejects that outright
-# ("Geoparquet metadata does not have a version"). Turning the conversion off
-# reads the file as plain parquet, with `geometry` as a BLOB -- harmless here,
-# since every caller drops that column.
+# With GeoParquet conversion on (DuckDB's default), DuckDB reads `geometry`
+# according to the file's "geo" metadata, and neither generation of the file
+# survives that from R:
+#   - vintages through 20261030 were written by sfarrow, whose "geo" metadata
+#     has no `version` key, and DuckDB refuses the file outright
+#     ("Geoparquet metadata does not have a version");
+#   - vintages from 20261127 are written by GDAL as valid GeoParquet 1.1, and
+#     DuckDB 1.5 converts `geometry` to its GEOMETRY type, which the R duckdb
+#     client cannot return ("Unknown column type for prepare: GEOMETRY(...)").
+# With conversion off, both read the same way: `geometry` arrives as a BLOB of
+# WKB, which .rin_as_sf() turns into sf when geometry is wanted.
 #
-# The normal read is attempted first, so a file with valid GeoParquet metadata
-# (a future writer, or a DuckDB that tolerates this one) is read on DuckDB's
-# own terms, and the fallback is keyed to the metadata error alone so genuine
-# failures (a missing key, denied access) are raised from the first attempt
-# rather than retried.
-#
-# This has to run BEFORE dplyr::tbl(): tbl() reads the schema, and when that
-# read fails it reports only "Can't query fields." -- too generic to key a
-# fallback on. A LIMIT 0 query reads the same parquet footer and surfaces the
-# real error, so the probe happens here and the setting is already in place by
-# the time the lazy table is built.
-.rin_prepare_con <- function(con, uri) {
-  cnd <- tryCatch({
-    DBI::dbGetQuery(con, sprintf("SELECT * FROM read_parquet('%s') LIMIT 0", uri))
-    NULL
-  }, error = function(e) e)
-
-  if (is.null(cnd)) return(invisible(FALSE))
-  if (!grepl("geoparquet", conditionMessage(cnd), ignore.case = TRUE)) stop(cnd)
-
+# Set on the connection before any query or dplyr::tbl() touches the file,
+# since tbl() reads the schema as soon as it is built.
+.rin_plain_parquet <- function(con) {
   DBI::dbExecute(con, "SET enable_geoparquet_conversion = false;")
-  invisible(TRUE)
+  invisible(con)
+}
+
+
+# Internal: the CRS a vintage's "geo" metadata declares for `geometry`.
+#
+# GDAL writes PROJJSON (GeoParquet 1.x); sfarrow wrote WKT. With no CRS stated,
+# GeoParquet defines the default as OGC:CRS84. Read with conversion off, since
+# conversion on refuses the sfarrow files before the metadata can be read.
+.rin_parquet_crs <- function(con, uri) {
+  geo <- DBI::dbGetQuery(con, sprintf(
+    "SELECT decode(value) AS geo FROM parquet_kv_metadata('%s') WHERE decode(key) = 'geo'",
+    uri
+  ))$geo
+  if (length(geo) == 0) {
+    stop("No GeoParquet 'geo' metadata in ", uri, call. = FALSE)
+  }
+
+  crs <- jsonlite::fromJSON(geo[1], simplifyVector = FALSE)$columns$geometry$crs
+  if (is.null(crs)) return(sf::st_crs("OGC:CRS84"))
+  if (is.character(crs)) return(sf::st_crs(crs))
+  sf::st_crs(as.character(jsonlite::toJSON(crs, auto_unbox = TRUE, digits = NA)))
+}
+
+
+# Internal: turn a data.frame whose `geometry` is WKB bytes into an sf object.
+.rin_as_sf <- function(df, crs) {
+  wkb <- structure(unclass(df$geometry), class = "WKB")
+  df$geometry <- NULL
+  sf::st_sf(df, geometry = sf::st_as_sfc(wkb, crs = crs))
+}
+
+
+# Internal: SELECT over one vintage's parquet, flags made logical, with or
+# without `geometry`.
+.rin_service_areas_sql <- function(con, uri, geom = FALSE) {
+  sprintf("SELECT *%s%s FROM read_parquet('%s')",
+          if (geom) "" else " EXCLUDE (geometry)",
+          .rin_legacy_flag_sql(con, uri), uri)
 }
 
 
@@ -205,7 +231,11 @@ get_rin_vintages <- function(s3_bucket = "cori.data.rin",
 #' The caller owns the connection. A lazy table stops working once its
 #' connection is closed, so this cannot clean up after itself: either pass an
 #' open `con` and close it yourself, or close the one this opens, which is
-#' reachable with `dbplyr::remote_con()`.
+#' reachable with `dbplyr::remote_con()`. The connection is set to read
+#' parquet without GeoParquet conversion
+#' (`SET enable_geoparquet_conversion = false`), including one you pass in.
+#' For geometry, use `get_rin_service_areas(geom = TRUE)`; for an open-ended
+#' query with DuckDB's default settings, use [read_rin_from_s3()].
 #'
 #' Requires valid IAM credentials configured locally -- see
 #' [get_rin_service_areas()].
@@ -242,12 +272,9 @@ rin_service_areas_tbl <- function(vintage        = "latest",
     uri <- sprintf("s3://%s/%sdata_processed/%s/rin_service_areas.parquet",
                    s3_bucket, s3_path_prefix, vintage_tag)
 
-    .rin_prepare_con(con, uri)
+    .rin_plain_parquet(con)
 
-    lazy_tbl <- dplyr::tbl(con, dplyr::sql(sprintf(
-      "SELECT * EXCLUDE (geometry)%s FROM read_parquet('%s')",
-      .rin_legacy_flag_sql(con, uri), uri
-    )))
+    lazy_tbl <- dplyr::tbl(con, dplyr::sql(.rin_service_areas_sql(con, uri, geom = FALSE)))
 
     if (latest_only) {
       lazy_tbl <- dplyr::filter(lazy_tbl, latest_version)
@@ -265,10 +292,19 @@ rin_service_areas_tbl <- function(vintage        = "latest",
 #' Get RIN service areas from S3
 #'
 #' Reads `rin_service_areas.parquet` for one vintage from the private
-#' `cori.data.rin` bucket and returns it without the `geometry` column, with
-#' the same columns and types as the `rin_service_areas` data object shipped
-#' with this package. The `_LATEST` pointer decides which vintage is read by
-#' default.
+#' `cori.data.rin` bucket. By default (`geom = FALSE`) it returns a plain
+#' data.frame without the `geometry` column, with the same columns and types as
+#' the `rin_service_areas` data object shipped with this package; with
+#' `geom = TRUE` it returns an `sf` object with the county polygons. The
+#' `_LATEST` pointer decides which vintage is read by default.
+#'
+#' Either way the parquet is read with GeoParquet conversion off
+#' (`SET enable_geoparquet_conversion = false`), so `geometry` arrives as WKB
+#' bytes: DuckDB refuses the GeoParquet metadata of vintages through 20261030,
+#' and from 20261127 converts `geometry` to a GEOMETRY type the R duckdb
+#' client cannot return. With `geom = TRUE` the WKB is turned into `sf`
+#' polygons in the CRS the file's GeoParquet metadata declares. For a query
+#' with DuckDB's default settings, use [read_rin_from_s3()].
 #'
 #' Unlike the packaged `rin_service_areas` object -- a snapshot frozen at the
 #' last package build -- this reads whatever the pipeline published most
@@ -292,37 +328,117 @@ rin_service_areas_tbl <- function(vintage        = "latest",
 #' @param latest_only Logical. Keep only current records
 #'   (`latest_version` is `TRUE`). Default: `FALSE`, i.e. the full version
 #'   history.
+#' @param geom Logical. `FALSE` (default): drop `geometry` and return a plain
+#'   data.frame. `TRUE`: return an `sf` object with `geometry` as county
+#'   polygons.
 #' @param s3_bucket Character. S3 bucket. Default: `"cori.data.rin"`.
 #' @param s3_path_prefix Character. Optional prefix, e.g. `"test/"`. Default:
 #'   `""`.
 #'
-#' @return A data.frame with one row per community, county and version.
+#' @return One row per community, county and version: a data.frame, or an `sf`
+#'   object when `geom = TRUE`.
 #' @export
 #'
 #' @examples
 #' \dontrun{
 #' rin <- get_rin_service_areas()
 #' current <- get_rin_service_areas(latest_only = TRUE)
+#' current_sf <- get_rin_service_areas(latest_only = TRUE, geom = TRUE)
 #' }
 get_rin_service_areas <- function(vintage        = "latest",
                                   latest_only    = FALSE,
+                                  geom           = FALSE,
                                   s3_bucket      = "cori.data.rin",
                                   s3_path_prefix = "") {
+
+  stopifnot(is.logical(geom), length(geom) == 1L, !is.na(geom))
 
   con <- .rin_s3_con(s3_bucket)
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
 
   vintage_tag <- .rin_resolve_vintage(vintage, s3_bucket, s3_path_prefix, con)
 
-  lazy_tbl <- rin_service_areas_tbl(
-    vintage        = vintage_tag,
-    latest_only    = latest_only,
-    s3_bucket      = s3_bucket,
-    s3_path_prefix = s3_path_prefix,
-    con            = con
-  )
+  if (geom) {
+    uri <- sprintf("s3://%s/%sdata_processed/%s/rin_service_areas.parquet",
+                   s3_bucket, s3_path_prefix, vintage_tag)
+    .rin_plain_parquet(con)
+    # Wrapped so the filter sees latest_version after the legacy "Yes"/"No"
+    # conversion, not the stored string.
+    sql <- sprintf("SELECT * FROM (%s)%s", .rin_service_areas_sql(con, uri, geom = TRUE),
+                   if (latest_only) " WHERE latest_version" else "")
+    df <- .rin_as_sf(DBI::dbGetQuery(con, sql), .rin_parquet_crs(con, uri))
+  } else {
+    lazy_tbl <- rin_service_areas_tbl(
+      vintage        = vintage_tag,
+      latest_only    = latest_only,
+      s3_bucket      = s3_bucket,
+      s3_path_prefix = s3_path_prefix,
+      con            = con
+    )
+    df <- as.data.frame(dplyr::collect(lazy_tbl))
+  }
 
-  df <- as.data.frame(dplyr::collect(lazy_tbl))
+  message(sprintf("cori.data.rin: %s | %s rows", vintage_tag,
+                  format(nrow(df), big.mark = ",")))
+  df
+}
+
+
+#' Query a vintage of rin_service_areas on S3
+#'
+#' Runs `SELECT <select> FROM read_parquet(<vintage>) [WHERE <filters>]`
+#' against one vintage's `rin_service_areas.parquet` and returns the result,
+#' for queries the other readers do not cover. The connection keeps DuckDB's
+#' default settings: unlike [get_rin_service_areas()] and
+#' [rin_service_areas_tbl()], GeoParquet conversion stays on, and nothing is
+#' converted on read (older vintages keep `latest_version` and
+#' `primary_county_flag` as `"Yes"`/`"No"`).
+#'
+#' With conversion on, DuckDB reads `geometry` as its GEOMETRY type. The R
+#' duckdb client (1.5) cannot return that type, so leave `geometry` out of
+#' `select` (e.g. `"* EXCLUDE (geometry)"`) unless your duckdb returns it.
+#' Vintages through 20261030 carry GeoParquet metadata DuckDB refuses, so
+#' with conversion on they cannot be read here at all; use
+#' [get_rin_service_areas()] for those.
+#'
+#' Requires valid IAM credentials configured locally -- see
+#' [get_rin_service_areas()].
+#'
+#' @inheritParams get_rin_service_areas
+#' @param select Character. The SELECT list, as SQL. Default: `"*"`.
+#' @param filters Character. A WHERE condition, as SQL, or `NULL` (default)
+#'   for every row. Several conditions are joined with `AND`.
+#'
+#' @return A data.frame.
+#' @export
+#'
+#' @examples
+#' \dontrun{
+#' read_rin_from_s3(select = "* EXCLUDE (geometry)", filters = "latest_version")
+#'
+#' read_rin_from_s3(
+#'   select  = "rin_community, county, year_joined",
+#'   filters = c("latest_version", "statefp = '46'")
+#' )
+#' }
+read_rin_from_s3 <- function(vintage        = "latest",
+                             select         = "*",
+                             filters        = NULL,
+                             s3_bucket      = "cori.data.rin",
+                             s3_path_prefix = "") {
+
+  con <- .rin_s3_con(s3_bucket)
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  vintage_tag <- .rin_resolve_vintage(vintage, s3_bucket, s3_path_prefix, con)
+  uri <- sprintf("s3://%s/%sdata_processed/%s/rin_service_areas.parquet",
+                 s3_bucket, s3_path_prefix, vintage_tag)
+
+  sql <- sprintf("SELECT %s FROM read_parquet('%s')", select, uri)
+  if (length(filters) > 0) {
+    sql <- paste(sql, "WHERE", paste(sprintf("(%s)", filters), collapse = " AND "))
+  }
+  df <- DBI::dbGetQuery(con, sql)
 
   message(sprintf("cori.data.rin: %s | %s rows", vintage_tag,
                   format(nrow(df), big.mark = ",")))
