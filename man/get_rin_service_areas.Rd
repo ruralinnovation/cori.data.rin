@@ -7,6 +7,7 @@
 get_rin_service_areas(
   vintage = "latest",
   latest_only = FALSE,
+  geom = FALSE,
   s3_bucket = "cori.data.rin",
   s3_path_prefix = ""
 )
@@ -19,22 +20,36 @@ date stamp such as \code{"20261009"} (or \code{"vintage_20261009"}).}
 (\code{latest_version} is \code{TRUE}). Default: \code{FALSE}, i.e. the full version
 history.}
 
+\item{geom}{Logical. \code{FALSE} (default): drop \code{geometry} and return a plain
+data.frame. \code{TRUE}: return an \code{sf} object with \code{geometry} as county
+polygons.}
+
 \item{s3_bucket}{Character. S3 bucket. Default: \code{"cori.data.rin"}.}
 
 \item{s3_path_prefix}{Character. Optional prefix, e.g. \code{"test/"}. Default:
 \code{""}.}
 }
 \value{
-A data.frame with one row per community, county and version.
+One row per community, county and version: a data.frame, or an \code{sf}
+object when \code{geom = TRUE}.
 }
 \description{
 Reads \code{rin_service_areas.parquet} for one vintage from the private
-\code{cori.data.rin} bucket and returns it without the \code{geometry} column, with
-the same columns and types as the \code{rin_service_areas} data object shipped
-with this package. The \verb{_LATEST} pointer decides which vintage is read by
-default.
+\code{cori.data.rin} bucket. By default (\code{geom = FALSE}) it returns a plain
+data.frame without the \code{geometry} column, with the same columns and types as
+the \code{rin_service_areas} data object shipped with this package; with
+\code{geom = TRUE} it returns an \code{sf} object with the county polygons. The
+\verb{_LATEST} pointer decides which vintage is read by default.
 }
 \details{
+Either way the parquet is read with GeoParquet conversion off
+(\verb{SET enable_geoparquet_conversion = false}), so \code{geometry} arrives as WKB
+bytes: DuckDB refuses the GeoParquet metadata of vintages through 20261030,
+and from 20261127 converts \code{geometry} to a GEOMETRY type the R duckdb
+client cannot return. With \code{geom = TRUE} the WKB is turned into \code{sf}
+polygons in the CRS the file's GeoParquet metadata declares. For a query
+with DuckDB's default settings, use \code{\link[=read_rin_from_s3]{read_rin_from_s3()}}.
+
 Unlike the packaged \code{rin_service_areas} object -- a snapshot frozen at the
 last package build -- this reads whatever the pipeline published most
 recently.
@@ -56,5 +71,6 @@ in \verb{~/.aws/credentials} or in the \code{AWS_ACCESS_KEY_ID} /
 \dontrun{
 rin <- get_rin_service_areas()
 current <- get_rin_service_areas(latest_only = TRUE)
+current_sf <- get_rin_service_areas(latest_only = TRUE, geom = TRUE)
 }
 }
